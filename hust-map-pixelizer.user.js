@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         HUST Map Pixelizer · 校园地图像素化框选工具
 // @namespace    hust-map-pixelizer
-// @version      0.7.1
-// @description  在校园地图（ArcGIS）上拖拽框选，按可配置比例尺与旋转角生成 Minecraft 方块网格的像素化视图；颜色优先取自矢量要素，底图经 takeScreenshot 兜底采样
+// @version      0.8.0
+// @description  在校园地图（ArcGIS）上拖拽框选，按可配置比例尺与旋转角生成 Minecraft 方块网格的像素化视图；支持导出 PNG 图片及 .litematic / .schematic / .schem 投影文件
 // @match        https://map.hust.edu.cn/*
 // @run-at       document-idle
 // @noframes
@@ -25,6 +25,9 @@
       rotation: 0,       // 采样网格旋转角（度，正值顺时针）
       mppManual: null,   // 手动校准的 米/像素；null = 自动
       sampleMode: 'mode',  // 底图采样方式：point 单点 | mean 均值 | median 中位数 | mode 众数（默认）
+      schemFormat: 'litematic', // 投影导出格式：litematic | schematic | schem
+      palMode: 'campus',        // 投影材质调色板：campus | concrete | natural | wool | accurate
+      buildingHeight: 1,        // 建筑层高：1 平面单层 | 2 建筑格凸起 1 格
     };
   const MAX_CELLS = 40000;
   const MAX_FEATURES_PER_LAYER = 3000;
@@ -263,6 +266,8 @@
 #cmpx-panel button.cmpx-act.on { background: #ff4d4f; border-color: #ff4d4f; }
 #cmpx-panel button.cmpx-mini { padding: 4px 8px; border: 1px solid #dcdfe6; border-radius: 4px;
   background: #fff; color: #606266; cursor: pointer; font: inherit; }
+#cmpx-panel button.cmpx-sub { padding: 4px 10px; border: 1px solid #1677ff; border-radius: 4px;
+  background: #ecf5ff; color: #1677ff; cursor: pointer; font: inherit; }
 #cmpx-panel .cmpx-mppinfo { color: #909399; font-size: 11px; flex: 1; }
 /* 预览画布按原始像素尺寸显示（不压缩），超出面板部分滚动查看——
    否则 CSS 非整数倍缩放会把 1px 网格线压得忽粗忽细（此前“网格线不均匀”的原因） */
@@ -279,11 +284,17 @@
     const panel = document.createElement('div');
     panel.id = 'cmpx-panel';
     panel.innerHTML = `
-<div class="cmpx-head"><b>像素化框选 v0.7</b><button data-act="collapse" title="收起/展开">—</button></div>
+<div class="cmpx-head"><b>像素化框选 v0.8</b><button data-act="collapse" title="收起/展开">—</button></div>
 <div class="cmpx-body">
   <div class="cmpx-row"><button class="cmpx-act" data-act="toggle">① 开始框选</button>
-       <button class="cmpx-mini" data-act="export">导出图片</button>
+       <button class="cmpx-mini" data-act="export">导出PNG</button>
        <button class="cmpx-mini" data-act="clear">清除</button></div>
+  <div class="cmpx-row"><button class="cmpx-sub" data-act="export-schem">导出投影</button>
+       <select id="cmpx-sfmt" style="flex:1">
+         <option value="litematic">.litematic (Litematica)</option>
+         <option value="schematic">.schematic (1.12/MCEdit)</option>
+         <option value="schem">.schem (WorldEdit)</option>
+       </select></div>
   <label><span>比例尺 (格/米)</span><input type="number" id="cmpx-scale" step="0.05" min="0.1"></label>
   <label><span>旋转角 (°)</span><input type="number" id="cmpx-rot" step="0.1">
        <button class="cmpx-mini" data-act="rot-">−0.1</button><button class="cmpx-mini" data-act="rot+">+0.1</button></label>
@@ -292,6 +303,17 @@
        <option value="mean">均值</option>
        <option value="median">中位数</option>
        <option value="mode">众数</option>
+  </select></label>
+  <label><span>投影材质</span><select id="cmpx-pal">
+       <option value="campus">校园放样（推荐）</option>
+       <option value="concrete">16色混凝土</option>
+       <option value="natural">自然地形方块</option>
+       <option value="wool">16色羊毛</option>
+       <option value="accurate">原色精确匹配</option>
+  </select></label>
+  <label><span>建筑高度</span><select id="cmpx-bheight">
+       <option value="1">1层平面（默认）</option>
+       <option value="2">建筑+1层（凸起）</option>
   </select></label>
   <label><span>米/像素</span><input type="number" id="cmpx-mpp" step="0.01" min="0" placeholder="自动">
        <span class="cmpx-mppinfo" id="cmpx-mppinfo"></span></label>
@@ -345,6 +367,7 @@
       if (act === 'collapse') body.style.display = body.style.display === 'none' ? '' : 'none';
       if (act === 'toggle') setArmed(!armed);
       if (act === 'export') exportImage();
+      if (act === 'export-schem') exportSchematic();
       if (act === 'clear') {
         selRect = null; lastResult = null;
         if (!armed) overlay.style.display = 'none';
@@ -361,11 +384,15 @@
     function setStatus(t) { statusEl.textContent = t; }
 
     const inScale = $('#cmpx-scale'), inRot = $('#cmpx-rot'), inMpp = $('#cmpx-mpp'), inMode = $('#cmpx-smode');
+    const inSfmt = $('#cmpx-sfmt'), inPal = $('#cmpx-pal'), inBheight = $('#cmpx-bheight');
     function syncInputs() {
       inScale.value = cfg.scale;
       inRot.value = cfg.rotation;
       inMpp.value = cfg.mppManual != null ? cfg.mppManual : '';
       inMode.value = cfg.sampleMode || 'point';
+      inSfmt.value = cfg.schemFormat || 'litematic';
+      inPal.value = cfg.palMode || 'campus';
+      inBheight.value = String(cfg.buildingHeight === 2 ? 2 : 1);
     }
     function cfgChanged() {
       saveCfg();
@@ -389,6 +416,22 @@
         cfg.sampleMode = inMode.value;
         cfgChanged();
       }
+    });
+    inSfmt.addEventListener('change', () => {
+      if (['litematic', 'schematic', 'schem'].includes(inSfmt.value)) {
+        cfg.schemFormat = inSfmt.value;
+        saveCfg();
+      }
+    });
+    inPal.addEventListener('change', () => {
+      if (['campus', 'concrete', 'natural', 'wool', 'accurate'].includes(inPal.value)) {
+        cfg.palMode = inPal.value;
+        saveCfg();
+      }
+    });
+    inBheight.addEventListener('change', () => {
+      cfg.buildingHeight = inBheight.value === '2' ? 2 : 1;
+      saveCfg();
     });
 
     function setArmed(on) {
@@ -540,6 +583,7 @@
         //     子点偏移是格的固定比例且随网格旋转（世界锚定），不破坏分块唯一性；
         //     建筑判定用 3×3 多数表决（>50% 子点命中同一建筑才算建筑格），未达多数退回底图聚合。
         const colors = new Array(cols * rows).fill(null);
+        const kinds = new Uint8Array(cols * rows);   // 1 = 建筑矢量要素命中，0 = 底图/空
         const isPoint = (cfg.sampleMode || 'point') === 'point';
         const SUBS = isPoint ? [[0.5, 0.5]]
           : [[0.25, 0.25], [0.5, 0.25], [0.75, 0.25], [0.25, 0.5], [0.5, 0.5], [0.75, 0.5], [0.25, 0.75], [0.5, 0.75], [0.75, 0.75]];
@@ -549,11 +593,12 @@
             D.y + sin * ((c.i + fu) * cellW) + cos * ((c.j + fv) * cellW),
           ]);
           let colCss = null;
+          let isBuilding = 0;
           // 1) 建筑层：point 取中心命中；聚合模式取 3×3 子点多数表决
           if (isPoint) {
             for (const it of items) {
               if (c.wx < it.xmin || c.wx > it.xmax || c.wy < it.ymin || c.wy > it.ymax) continue;
-              if (pointInRings(it.rings, c.wx, c.wy)) { colCss = cssColor(it.col); break; }
+              if (pointInRings(it.rings, c.wx, c.wy)) { colCss = cssColor(it.col); isBuilding = 1; break; }
             }
           } else {
             const votes = {};
@@ -569,7 +614,7 @@
                 }
               }
             }
-            if (bestN * 2 > subWorld.length) colCss = cssColor(items[bestK].col);
+            if (bestN * 2 > subWorld.length) { colCss = cssColor(items[bestK].col); isBuilding = 1; }
           }
             // 2) 底图：point 取中心单像素；聚合模式取 3×3 子像素按所选方式聚合。
             //    文字/标注过滤：地名文字烙在底图瓦片里，为低饱和偏暗像素
@@ -615,11 +660,13 @@
                 }
               }
             }
-            colors[(rows - 1 - (c.j - jA)) * cols + (c.i - iA)] = colCss;   // 行序翻转：数组第 0 行 = 最北（图像上方），与地图朝向一致
+            const cellIdx = (rows - 1 - (c.j - jA)) * cols + (c.i - iA);
+            colors[cellIdx] = colCss;   // 行序翻转：数组第 0 行 = 最北（图像上方），与地图朝向一致
+            kinds[cellIdx] = isBuilding;
         }
 
           lastResult = {
-            cols, rows, colors, g, i0: iA, j0: jA, mpp,
+            cols, rows, colors, kinds, g, i0: iA, j0: jA, mpp,
             scale: cfg.scale, rotation: cfg.rotation,
             cellTrue, cellW, included: included.length,
           };
@@ -766,6 +813,474 @@
         }, 'image/png');
       }
 
+    // ================== 导出 Minecraft 投影文件 ==================
+    const MC_DATA_VERSION = 2975; // Minecraft 1.18.2（1.13–1.21+ 均兼容当前基础方块名）
+    const AIR_BLOCK = { id: 'minecraft:air', legacy: [0, 0] };
+
+    // 统一材质表：所有方块均同时具备 1.13+ 命名与 1.12.2 legacy (id, data)，保证 .litematic/.schem/.schematic 一致导出
+    const MC_BLOCKS = [
+      { id: 'minecraft:white_concrete', rgb: [207, 213, 214], legacy: [251, 0], groups: ['campus', 'concrete', 'natural', 'accurate'] },
+      { id: 'minecraft:orange_concrete', rgb: [224, 97, 1], legacy: [251, 1], groups: ['campus', 'concrete', 'accurate'] },
+      { id: 'minecraft:magenta_concrete', rgb: [169, 48, 159], legacy: [251, 2], groups: ['concrete', 'accurate'] },
+      { id: 'minecraft:light_blue_concrete', rgb: [36, 137, 199], legacy: [251, 3], groups: ['campus', 'concrete', 'accurate'] },
+      { id: 'minecraft:yellow_concrete', rgb: [241, 175, 21], legacy: [251, 4], groups: ['campus', 'concrete', 'accurate'] },
+      { id: 'minecraft:lime_concrete', rgb: [94, 169, 24], legacy: [251, 5], groups: ['campus', 'concrete', 'accurate'] },
+      { id: 'minecraft:pink_concrete', rgb: [214, 101, 143], legacy: [251, 6], groups: ['concrete', 'accurate'] },
+      { id: 'minecraft:gray_concrete', rgb: [54, 57, 61], legacy: [251, 7], groups: ['campus', 'concrete', 'natural', 'accurate'] },
+      { id: 'minecraft:light_gray_concrete', rgb: [125, 125, 115], legacy: [251, 8], groups: ['campus', 'concrete', 'natural', 'accurate'] },
+      { id: 'minecraft:cyan_concrete', rgb: [21, 119, 136], legacy: [251, 9], groups: ['campus', 'concrete', 'accurate'] },
+      { id: 'minecraft:purple_concrete', rgb: [100, 32, 156], legacy: [251, 10], groups: ['concrete', 'accurate'] },
+      { id: 'minecraft:blue_concrete', rgb: [45, 47, 143], legacy: [251, 11], groups: ['campus', 'concrete', 'accurate'] },
+      { id: 'minecraft:brown_concrete', rgb: [96, 60, 32], legacy: [251, 12], groups: ['concrete', 'accurate'] },
+      { id: 'minecraft:green_concrete', rgb: [73, 91, 36], legacy: [251, 13], groups: ['campus', 'concrete', 'accurate'] },
+      { id: 'minecraft:red_concrete', rgb: [142, 33, 33], legacy: [251, 14], groups: ['campus', 'concrete', 'accurate'] },
+      { id: 'minecraft:black_concrete', rgb: [8, 10, 15], legacy: [251, 15], groups: ['campus', 'concrete', 'natural', 'accurate'] },
+
+      { id: 'minecraft:white_terracotta', rgb: [209, 177, 161], legacy: [159, 0], groups: ['campus', 'natural', 'accurate'] },
+      { id: 'minecraft:orange_terracotta', rgb: [161, 83, 37], legacy: [159, 1], groups: ['accurate'] },
+      { id: 'minecraft:light_blue_terracotta', rgb: [113, 108, 137], legacy: [159, 3], groups: ['accurate'] },
+      { id: 'minecraft:yellow_terracotta', rgb: [186, 133, 35], legacy: [159, 4], groups: ['campus', 'accurate'] },
+      { id: 'minecraft:pink_terracotta', rgb: [161, 78, 78], legacy: [159, 6], groups: ['campus', 'natural', 'accurate'] },
+      { id: 'minecraft:cyan_terracotta', rgb: [86, 91, 91], legacy: [159, 9], groups: ['accurate'] },
+      { id: 'minecraft:blue_terracotta', rgb: [74, 59, 91], legacy: [159, 11], groups: ['accurate'] },
+      { id: 'minecraft:brown_terracotta', rgb: [77, 51, 35], legacy: [159, 12], groups: ['accurate'] },
+      { id: 'minecraft:green_terracotta', rgb: [76, 83, 42], legacy: [159, 13], groups: ['natural', 'accurate'] },
+      { id: 'minecraft:red_terracotta', rgb: [143, 61, 46], legacy: [159, 14], groups: ['accurate'] },
+      { id: 'minecraft:terracotta', rgb: [152, 93, 67], legacy: [172, 0], groups: ['campus', 'natural', 'accurate'] },
+
+      { id: 'minecraft:smooth_sandstone', rgb: [223, 214, 170], legacy: [24, 2], groups: ['campus', 'accurate'] },
+      { id: 'minecraft:sandstone', rgb: [216, 203, 155], legacy: [24, 0], groups: ['natural', 'accurate'] },
+      { id: 'minecraft:grass_block', rgb: [127, 178, 56], legacy: [2, 0], groups: ['natural', 'accurate'] },
+      { id: 'minecraft:stone', rgb: [125, 125, 125], legacy: [1, 0], groups: ['natural', 'accurate'] },
+      { id: 'minecraft:dirt', rgb: [134, 96, 67], legacy: [3, 0], groups: ['natural', 'accurate'] },
+      { id: 'minecraft:oak_planks', rgb: [162, 130, 78], legacy: [5, 0], groups: ['natural', 'accurate'] },
+      { id: 'minecraft:water', rgb: [63, 118, 228], legacy: [9, 0], groups: ['natural'] },
+
+      { id: 'minecraft:white_wool', rgb: [233, 236, 236], legacy: [35, 0], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:orange_wool', rgb: [240, 118, 19], legacy: [35, 1], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:magenta_wool', rgb: [189, 68, 179], legacy: [35, 2], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:light_blue_wool', rgb: [58, 175, 217], legacy: [35, 3], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:yellow_wool', rgb: [248, 197, 39], legacy: [35, 4], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:lime_wool', rgb: [112, 185, 25], legacy: [35, 5], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:pink_wool', rgb: [237, 141, 172], legacy: [35, 6], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:gray_wool', rgb: [62, 68, 71], legacy: [35, 7], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:light_gray_wool', rgb: [142, 142, 134], legacy: [35, 8], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:cyan_wool', rgb: [21, 137, 145], legacy: [35, 9], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:purple_wool', rgb: [121, 42, 172], legacy: [35, 10], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:blue_wool', rgb: [53, 57, 157], legacy: [35, 11], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:brown_wool', rgb: [114, 71, 40], legacy: [35, 12], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:green_wool', rgb: [84, 109, 27], legacy: [35, 13], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:red_wool', rgb: [160, 39, 34], legacy: [35, 14], groups: ['wool', 'accurate'] },
+      { id: 'minecraft:black_wool', rgb: [20, 21, 25], legacy: [35, 15], groups: ['wool', 'accurate'] },
+    ];
+
+    function rgbToLab(r, g, b) {
+      const lin = (c) => {
+        const v = c / 255;
+        return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+      };
+      const R = lin(r), G = lin(g), B = lin(b);
+      const X = (R * 0.4124564 + G * 0.3575761 + B * 0.1804375) / 0.95047;
+      const Y = (R * 0.2126729 + G * 0.7151522 + B * 0.0721750);
+      const Z = (R * 0.0193339 + G * 0.1191920 + B * 0.9503041) / 1.08883;
+      const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+      const fx = f(X), fy = f(Y), fz = f(Z);
+      return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+    }
+
+    for (const blk of MC_BLOCKS) {
+      const [L, a, b] = rgbToLab(blk.rgb[0], blk.rgb[1], blk.rgb[2]);
+      const C = Math.hypot(a, b);
+      blk.lab = [L, a, b];
+      blk.chroma = C;
+      blk.uab = C > 0 ? [a / C, b / C] : [0, 0];
+    }
+
+    function parseCssRgb(css) {
+      if (!css || typeof css !== 'string') return null;
+      const m = css.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+      if (!m) return null;
+      const a = m[4] !== undefined ? parseFloat(m[4]) : 1;
+      if (a <= 0.05) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3])];
+    }
+
+    // 校园地图多为高明度粉彩底图（草地/建筑/道路亮度均 >200，色度 C* 仅 10-22），
+    // 非 accurate 模式下对有色倾向像素优先按色相角匹配，防止粉彩绿/粉彩米全部塌缩为白色混凝土。
+    function matchMinecraftBlock(css, palMode = 'campus') {
+      const rgb = parseCssRgb(css);
+      if (!rgb) return AIR_BLOCK;
+      const candidates = MC_BLOCKS.filter((b) => b.groups.includes(palMode));
+      const pool = candidates.length ? candidates : MC_BLOCKS;
+      const [L, a, b] = rgbToLab(rgb[0], rgb[1], rgb[2]);
+      const C = Math.hypot(a, b);
+      const boostHue = palMode !== 'accurate';
+
+      let best = pool[0], bestDist = Infinity;
+      if (!boostHue) {
+        for (const blk of pool) {
+          const [pL, pa, pb] = blk.lab;
+          const d = (L - pL) ** 2 + (a - pa) ** 2 + (b - pb) ** 2;
+          if (d < bestDist) { bestDist = d; best = blk; }
+        }
+        return best;
+      }
+      if (C < 4.5) {
+        for (const blk of pool) {
+          const [pL, pa, pb] = blk.lab;
+          const d = (L - pL) ** 2 + (a - pa) ** 2 + (b - pb) ** 2 + blk.chroma ** 2 * 3.0;
+          if (d < bestDist) { bestDist = d; best = blk; }
+        }
+        return best;
+      }
+      const ua = a / C, ub = b / C;
+      for (const blk of pool) {
+        if (blk.chroma < 6.0) continue;   // 有色地图区域不退化为灰白方块
+        const hue2 = (ua - blk.uab[0]) ** 2 + (ub - blk.uab[1]) ** 2;
+        const d = hue2 * 4000.0 + (L - blk.lab[0]) ** 2 * 0.4 + (C - blk.chroma) ** 2 * 0.02;
+        if (d < bestDist) { bestDist = d; best = blk; }
+      }
+      return best;
+    }
+
+    // ---- 轻量大端 NBT 二进制编码器 ----
+    const TAG_END = 0, TAG_BYTE = 1, TAG_SHORT = 2, TAG_INT = 3, TAG_LONG = 4;
+    const TAG_BYTE_ARRAY = 7, TAG_STRING = 8, TAG_LIST = 9, TAG_COMPOUND = 10;
+    const TAG_INT_ARRAY = 11, TAG_LONG_ARRAY = 12;
+
+    class NbtWriter {
+      constructor(initialCap = 8192) {
+        this.buf = new Uint8Array(initialCap);
+        this.view = new DataView(this.buf.buffer);
+        this.pos = 0;
+        this.enc = new TextEncoder();
+      }
+      ensure(n) {
+        if (this.pos + n <= this.buf.length) return;
+        let cap = this.buf.length * 2;
+        while (cap < this.pos + n) cap *= 2;
+        const next = new Uint8Array(cap);
+        next.set(this.buf.subarray(0, this.pos));
+        this.buf = next;
+        this.view = new DataView(this.buf.buffer);
+      }
+      writeU8(v) { this.ensure(1); this.buf[this.pos++] = v & 0xff; }
+      writeI8(v) { this.ensure(1); this.view.setInt8(this.pos++, v); }
+      writeI16(v) { this.ensure(2); this.view.setInt16(this.pos, v, false); this.pos += 2; }
+      writeI32(v) { this.ensure(4); this.view.setInt32(this.pos, v, false); this.pos += 4; }
+      writeI64(v) { this.ensure(8); this.view.setBigInt64(this.pos, BigInt(v), false); this.pos += 8; }
+      writeU64(v) { this.ensure(8); this.view.setBigUint64(this.pos, BigInt(v), false); this.pos += 8; }
+      writeStrPayload(s) {
+        const bytes = this.enc.encode(s);
+        this.ensure(2 + bytes.length);
+        this.view.setUint16(this.pos, bytes.length, false);
+        this.pos += 2;
+        this.buf.set(bytes, this.pos);
+        this.pos += bytes.length;
+      }
+      tagHeader(type, name) { this.writeU8(type); this.writeStrPayload(name); }
+      byte(name, v) { this.tagHeader(TAG_BYTE, name); this.writeI8(v); }
+      short(name, v) { this.tagHeader(TAG_SHORT, name); this.writeI16(v); }
+      int(name, v) { this.tagHeader(TAG_INT, name); this.writeI32(v); }
+      long(name, v) { this.tagHeader(TAG_LONG, name); this.writeI64(v); }
+      str(name, v) { this.tagHeader(TAG_STRING, name); this.writeStrPayload(v); }
+      byteArray(name, u8) {
+        this.tagHeader(TAG_BYTE_ARRAY, name);
+        this.writeI32(u8.length);
+        this.ensure(u8.length);
+        this.buf.set(u8, this.pos);
+        this.pos += u8.length;
+      }
+      intArray(name, arr) {
+        this.tagHeader(TAG_INT_ARRAY, name);
+        this.writeI32(arr.length);
+        for (let i = 0; i < arr.length; i++) this.writeI32(arr[i]);
+      }
+      longArray(name, bigUintArr) {
+        this.tagHeader(TAG_LONG_ARRAY, name);
+        this.writeI32(bigUintArr.length);
+        for (let i = 0; i < bigUintArr.length; i++) this.writeU64(bigUintArr[i]);
+      }
+      listHeader(name, elemType, count) {
+        this.tagHeader(TAG_LIST, name);
+        this.writeU8(elemType);
+        this.writeI32(count);
+      }
+      compoundStart(name) { this.tagHeader(TAG_COMPOUND, name); }
+      compoundEnd() { this.writeU8(TAG_END); }
+      toUint8Array() { return this.buf.slice(0, this.pos); }
+    }
+
+    // ---- Gzip 压缩（优先原生 CompressionStream，回退纯 JS 无压缩 DEFLATE Gzip） ----
+    const CRC32_TABLE = (() => {
+      const t = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        t[i] = c >>> 0;
+      }
+      return t;
+    })();
+    function crc32(u8) {
+      let c = 0xffffffff;
+      for (let i = 0; i < u8.length; i++) c = CRC32_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    }
+    function gzipStoredFallback(u8) {
+      const maxBlock = 65535;
+      const blocks = Math.max(1, Math.ceil(u8.length / maxBlock));
+      const out = new Uint8Array(10 + u8.length + blocks * 5 + 8);
+      let p = 0;
+      out.set([0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff], p);
+      p += 10;
+      for (let i = 0; i < blocks; i++) {
+        const start = i * maxBlock;
+        const end = Math.min(u8.length, start + maxBlock);
+        const len = end - start;
+        const isLast = i === blocks - 1 ? 1 : 0;
+        out[p++] = isLast;
+        out[p++] = len & 0xff;
+        out[p++] = (len >>> 8) & 0xff;
+        const nlen = (~len) & 0xffff;
+        out[p++] = nlen & 0xff;
+        out[p++] = (nlen >>> 8) & 0xff;
+        out.set(u8.subarray(start, end), p);
+        p += len;
+      }
+      const dv = new DataView(out.buffer);
+      dv.setUint32(p, crc32(u8), true);
+      dv.setUint32(p + 4, u8.length >>> 0, true);
+      return out.subarray(0, p + 8);
+    }
+    async function gzipBytes(u8) {
+      if (typeof CompressionStream !== 'undefined') {
+        const cs = new CompressionStream('gzip');
+        const writer = cs.writable.getWriter();
+        writer.write(u8);
+        writer.close();
+        const buf = await new Response(cs.readable).arrayBuffer();
+        return new Uint8Array(buf);
+      }
+      return gzipStoredFallback(u8);
+    }
+
+    // ---- 投影体素网格构建（三种格式共享） ----
+    function buildSchematicGrid(result, palMode = 'campus', buildingHeight = 1) {
+      const { cols, rows, colors, kinds, i0, j0, scale, rotation } = result;
+      const height = buildingHeight === 2 ? 2 : 1;
+      const vol = cols * height * rows;
+      const palette = [AIR_BLOCK];
+      const palMap = new Map([[AIR_BLOCK.id, 0]]);
+      const colorCache = new Map();
+      const gridIndices = new Uint16Array(vol);
+      let totalBlocks = 0;
+
+      const getIdx = (blk) => {
+        if (palMap.has(blk.id)) return palMap.get(blk.id);
+        const idx = palette.length;
+        palette.push(blk);
+        palMap.set(blk.id, idx);
+        return idx;
+      };
+
+      for (let z = 0; z < rows; z++) {
+        for (let x = 0; x < cols; x++) {
+          const cellIdx = z * cols + x;
+          const css = colors[cellIdx];
+          if (!css) continue;
+          let blk = colorCache.get(css);
+          if (!blk) {
+            blk = matchMinecraftBlock(css, palMode);
+            colorCache.set(css, blk);
+          }
+          if (blk === AIR_BLOCK) continue;
+          const pIdx = getIdx(blk);
+          // 坐标序：(y * length + z) * width + x，x 东向(+X)、z 南向(+Z)、y 竖向(+Y)
+          gridIndices[z * cols + x] = pIdx;
+          totalBlocks++;
+          if (height === 2 && kinds && kinds[cellIdx] === 1) {
+            gridIndices[cols * rows + z * cols + x] = pIdx;
+            totalBlocks++;
+          }
+        }
+      }
+      return {
+        cols, height, rows, palette, gridIndices, totalBlocks,
+        i0, j0, scale, rotation, palMode,
+        mcOffsetX: i0, mcOffsetZ: -(j0 + rows - 1),
+      };
+    }
+
+    function packLitematicBitArray(indices, nbits) {
+      const numLongs = Math.ceil((indices.length * nbits) / 64);
+      const longs = new BigUint64Array(numLongs);
+      const nbitsB = BigInt(nbits);
+      const mask64 = 0xffffffffffffffffn;
+      for (let i = 0; i < indices.length; i++) {
+        const val = BigInt(indices[i]);
+        if (val === 0n) continue;
+        const startBitPos = BigInt(i) * nbitsB;
+        const startArr = Number(startBitPos >> 6n);
+        const startBit = startBitPos & 63n;
+        longs[startArr] = (longs[startArr] | (val << startBit)) & mask64;
+        const endArr = Number(((BigInt(i + 1) * nbitsB) - 1n) >> 6n);
+        if (endArr !== startArr) {
+          longs[endArr] = (longs[endArr] | (val >> (64n - startBit))) & mask64;
+        }
+      }
+      return longs;
+    }
+
+    function buildLitematicNbt(grid) {
+      const { cols, height, rows, palette, gridIndices, totalBlocks, i0, j0, scale, rotation, mcOffsetX, mcOffsetZ } = grid;
+      const now = BigInt(Date.now());
+      const nbits = Math.max(2, Math.ceil(Math.log2(palette.length)));
+      const packed = packLitematicBitArray(gridIndices, nbits);
+      const w = new NbtWriter();
+      w.compoundStart('');
+      w.int('Version', 6);
+      w.int('SubVersion', 1);
+      w.int('MinecraftDataVersion', MC_DATA_VERSION);
+
+      w.compoundStart('Metadata');
+      w.compoundStart('EnclosingSize');
+      w.int('x', cols); w.int('y', height); w.int('z', rows);
+      w.compoundEnd();
+      w.str('Author', 'hust-map-pixelizer');
+      w.str('Description', `scale=${scale}/m rot=${rotation}deg datum=(${i0},${j0}) mcOffset=(X:${mcOffsetX},Z:${mcOffsetZ})`);
+      w.str('Name', `HUST_${cols}x${rows}`);
+      w.str('Software', 'hust-map-pixelizer_0.8.0');
+      w.int('RegionCount', 1);
+      w.long('TimeCreated', now);
+      w.long('TimeModified', now);
+      w.int('TotalBlocks', totalBlocks);
+      w.int('TotalVolume', cols * height * rows);
+      w.intArray('PreviewImageData', []);
+      w.compoundEnd();
+
+      w.compoundStart('Regions');
+      w.compoundStart('HUST_Map');
+      w.compoundStart('Position');
+      w.int('x', 0); w.int('y', 0); w.int('z', 0);
+      w.compoundEnd();
+      w.compoundStart('Size');
+      w.int('x', cols); w.int('y', height); w.int('z', rows);
+      w.compoundEnd();
+      w.listHeader('BlockStatePalette', TAG_COMPOUND, palette.length);
+      for (const blk of palette) {
+        w.str('Name', blk.id);
+        w.compoundEnd();
+      }
+      w.listHeader('Entities', TAG_COMPOUND, 0);
+      w.listHeader('TileEntities', TAG_COMPOUND, 0);
+      w.listHeader('PendingBlockTicks', TAG_COMPOUND, 0);
+      w.listHeader('PendingFluidTicks', TAG_COMPOUND, 0);
+      w.longArray('BlockStates', packed);
+      w.compoundEnd();
+      w.compoundEnd();
+      w.compoundEnd();
+      return w.toUint8Array();
+    }
+
+    function buildMceditSchematicNbt(grid) {
+      const { cols, height, rows, palette, gridIndices } = grid;
+      if (cols > 32767 || rows > 32767 || height > 32767) {
+        throw new Error('.schematic 格式单边最大支持 32767 格');
+      }
+      const blocks = new Uint8Array(gridIndices.length);
+      const data = new Uint8Array(gridIndices.length);
+      for (let i = 0; i < gridIndices.length; i++) {
+        const blk = palette[gridIndices[i]];
+        blocks[i] = blk.legacy[0] & 0xff;
+        data[i] = blk.legacy[1] & 0x0f;
+      }
+      const w = new NbtWriter();
+      w.compoundStart('Schematic');
+      w.short('Width', cols);
+      w.short('Height', height);
+      w.short('Length', rows);
+      w.str('Materials', 'Alpha');
+      w.byteArray('Blocks', blocks);
+      w.byteArray('Data', data);
+      w.listHeader('Entities', TAG_COMPOUND, 0);
+      w.listHeader('TileEntities', TAG_COMPOUND, 0);
+      w.compoundEnd();
+      return w.toUint8Array();
+    }
+
+    function buildSpongeSchematicNbt(grid) {
+      const { cols, height, rows, palette, gridIndices } = grid;
+      if (cols > 32767 || rows > 32767 || height > 32767) {
+        throw new Error('.schem 格式单边最大支持 32767 格');
+      }
+      // Sponge v2 BlockData 使用 VarInt 编码调色板索引
+      const varBytes = [];
+      for (let i = 0; i < gridIndices.length; i++) {
+        let v = gridIndices[i];
+        while ((v & ~0x7f) !== 0) {
+          varBytes.push((v & 0x7f) | 0x80);
+          v >>>= 7;
+        }
+        varBytes.push(v & 0x7f);
+      }
+      const w = new NbtWriter();
+      w.compoundStart('Schematic');
+      w.int('Version', 2);
+      w.int('DataVersion', MC_DATA_VERSION);
+      w.short('Width', cols);
+      w.short('Height', height);
+      w.short('Length', rows);
+      w.intArray('Offset', [0, 0, 0]);
+      w.int('PaletteMax', palette.length);
+      w.compoundStart('Palette');
+      for (let i = 0; i < palette.length; i++) w.int(palette[i].id, i);
+      w.compoundEnd();
+      w.byteArray('BlockData', new Uint8Array(varBytes));
+      w.listHeader('Entities', TAG_COMPOUND, 0);
+      w.listHeader('BlockEntities', TAG_COMPOUND, 0);
+      w.compoundEnd();
+      return w.toUint8Array();
+    }
+
+    async function buildSchematicBytes(result, options = {}) {
+      if (!result) throw new Error('尚无采样结果');
+      const format = options.format || cfg.schemFormat || 'litematic';
+      const palMode = options.palMode || cfg.palMode || 'campus';
+      const buildingHeight = options.buildingHeight || cfg.buildingHeight || 1;
+      const grid = buildSchematicGrid(result, palMode, buildingHeight);
+      if (grid.totalBlocks === 0) throw new Error('选区内无有效非空方块');
+      let rawNbt;
+      if (format === 'schematic') rawNbt = buildMceditSchematicNbt(grid);
+      else if (format === 'schem') rawNbt = buildSpongeSchematicNbt(grid);
+      else rawNbt = buildLitematicNbt(grid);
+      const gz = await gzipBytes(rawNbt);
+      return { bytes: gz, ext: format, grid };
+    }
+
+    async function exportSchematic() {
+      if (!lastResult) { setStatus('⚠ 尚无结果：请先框选一次再导出。'); return; }
+      const fmt = cfg.schemFormat || 'litematic';
+      setStatus(`正在生成 .${fmt} 投影文件…`);
+      try {
+        const { bytes, ext, grid } = await buildSchematicBytes(lastResult, {
+          format: fmt,
+          palMode: cfg.palMode,
+          buildingHeight: cfg.buildingHeight,
+        });
+        const blob = new Blob([bytes], { type: 'application/octet-stream' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `HUST_${grid.cols}x${grid.rows}_1格${(1 / cfg.scale).toFixed(3)}m.${ext}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        setStatus(`✔ 已导出 .${ext}：${grid.cols}×${grid.height}×${grid.rows}（${grid.totalBlocks} 方块，${grid.palette.length - 1} 种材质，MC基准 X:${grid.mcOffsetX} Z:${grid.mcOffsetZ}）`);
+      } catch (e) {
+        setStatus('⚠ 导出投影失败：' + String(e && e.message || e).slice(0, 80));
+      }
+    }
+
     // 调试/自动化测试钩子
     window.__cmpx = {
       view: () => view, cfg,
@@ -773,6 +1288,7 @@
       get status() { return statusEl.textContent; },
       setArmed, pixelize: (r) => pixelize(r),
       buildExportCanvas, exportImage,
+      matchMinecraftBlock, buildSchematicGrid, buildSchematicBytes, exportSchematic,
       reRun: () => selRect && pixelize(selRect),
     };
 
